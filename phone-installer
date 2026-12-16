@@ -1,0 +1,403 @@
+#!/usr/bin/env bash
+# Keeps the iPhone on the latest build of every registered app without anyone watching. One launchd job checks
+# every 15 minutes while the Mac is awake (and once on wake or login) whether any app's main branch has app changes
+# the phone doesn't have yet. If the Mac is on power and the phone is reachable, it builds that commit and installs
+# it, one app at a time, so several merges never mean several iOS builds at once.
+#
+# Each app describes itself in a phone-install.conf at its repo root (see README.md); registering an app only
+# records where its repo lives on this Mac. Everything the tool keeps is in ~/.phone-installer, apart from the
+# launchd plist, which must live in ~/Library/LaunchAgents. ~/.phone-installer/uninstall.sh removes it all and works
+# without this repo or any app repo.
+#
+# Usage:
+#   phone-installer setup                install or update the background job (from a checkout of this repo)
+#   phone-installer register <repo>      add an app whose repo root holds a phone-install.conf
+#   phone-installer unregister <name>    drop an app and its build checkout
+#   phone-installer status               what the phone has and what is pending, per app
+#   phone-installer run [name]           one check-and-install pass (what the job runs), optionally for one app
+#   phone-installer mark <name> [sha]    record that the phone already has a commit (default: main), without building
+#   phone-installer log                  follow the log
+#   phone-installer uninstall            remove everything (same as ~/.phone-installer/uninstall.sh)
+set -euo pipefail
+
+LABEL="com.sampocs.phone-installer"
+# Both overridable so the tests can run against a throwaway home.
+HOME_DIR="${PHONE_INSTALLER_HOME:-$HOME/.phone-installer}"
+PLIST="${PHONE_INSTALLER_PLIST:-$HOME/Library/LaunchAgents/$LABEL.plist}"
+
+# The job runs this copy, so pulling or deleting the repo checkout can't change a run under it.
+BIN="$HOME_DIR/phone-installer"
+UNINSTALLER="$HOME_DIR/uninstall.sh"
+# One file per app: repo=<path> and branch=<branch>.
+APPS_DIR="$HOME_DIR/apps"
+# One file per app holding the commit the phone has. Apps' own install scripts write here too, so manual installs count.
+INSTALLED_DIR="$HOME_DIR/installed"
+# One git worktree per app, kept between builds so node_modules and the Xcode build are reused.
+BUILDS_DIR="$HOME_DIR/builds"
+LOCK_DIR="$HOME_DIR/run.lock"
+LOG_FILE="$HOME_DIR/phone-installer.log"
+CONFIG_FILE="phone-install.conf"
+INTERVAL_SECONDS=900
+NAME_PATTERN='^[a-z0-9][a-z0-9-]*$'
+
+log() {
+  echo "$(date '+%F %T') $*"
+}
+
+die() {
+  echo "$*" >&2
+  exit 1
+}
+
+notify() {
+  osascript -e "display notification \"$1\" with title \"Phone install\"" >/dev/null 2>&1 || true
+}
+
+# Prints the value of key $1 from key=value text on stdin (the last one wins); nothing if absent.
+conf_get() {
+  sed -n "s/^$1=//p" | tail -1
+}
+
+app_field() {
+  conf_get "$2" <"$APPS_DIR/$1"
+}
+
+registered_apps() {
+  [ -d "$APPS_DIR" ] || return 0
+  ls "$APPS_DIR"
+}
+
+on_ac_power() {
+  # Not a pipe into grep -q: under pipefail, grep exiting early can fail the pipeline.
+  grep -q "AC Power" <<<"$(pmset -g batt 2>/dev/null)"
+}
+
+phone_available() {
+  # Whole words, since "unavailable" contains "available".
+  grep iPhone <<<"$(xcrun devicectl list devices 2>/dev/null)" | grep -wE "connected|available" >/dev/null
+}
+
+# Prints origin/<branch> when the phone lacks the newest commit touching the app's paths; nothing otherwise.
+pending_sha() {
+  local name=$1 repo=$2 branch=$3 app_paths=$4
+  local -a paths
+  read -ra paths <<<"$app_paths"
+
+  local wanted
+  wanted=$(git -C "$repo" log -1 --format=%H "origin/$branch" -- "${paths[@]}")
+  if [ -z "$wanted" ]; then
+    return
+  fi
+
+  local installed=""
+  [ -f "$INSTALLED_DIR/$name" ] && installed=$(cat "$INSTALLED_DIR/$name")
+  if [ -n "$installed" ] && git -C "$repo" merge-base --is-ancestor "$wanted" "$installed" 2>/dev/null; then
+    return
+  fi
+  git -C "$repo" rev-parse "origin/$branch"
+}
+
+# Builds and installs one commit. Every step is checked by hand: errexit doesn't apply inside an `if` condition.
+build_and_install() {
+  local name=$1 repo=$2 target=$3 prepare=$4 install=$5
+  local tree="$BUILDS_DIR/$name"
+
+  # A tree whose worktree link died (the repo was re-cloned to the same path) can't be reused.
+  if [ -d "$tree" ] && ! git -C "$tree" rev-parse --git-dir >/dev/null 2>&1; then
+    rm -rf "$tree"
+  fi
+  if [ ! -d "$tree" ]; then
+    mkdir -p "$BUILDS_DIR"
+    git -C "$repo" worktree prune
+    git -C "$repo" worktree add --quiet --detach "$tree" "$target" || return 1
+  fi
+  git -C "$tree" checkout --quiet --detach --force "$target" || return 1
+
+  if [ -n "$prepare" ]; then
+    (cd "$tree" && bash -c "$prepare") || return 1
+  fi
+  (cd "$tree" && bash -c "$install") || return 1
+}
+
+run_app() {
+  local name=$1
+  local repo branch
+  repo=$(app_field "$name" repo)
+  branch=$(app_field "$name" branch)
+
+  # A Mac that no longer has the repo shouldn't keep building it.
+  if [ ! -d "$repo/.git" ]; then
+    log "$name: $repo is gone; unregistering it"
+    notify "The $name repo is gone, so its phone installs were removed."
+    unregister "$name"
+    return
+  fi
+
+  if ! git -C "$repo" fetch --quiet origin "$branch"; then
+    log "$name: fetch failed; will retry next pass"
+    return
+  fi
+  local conf
+  if ! conf=$(git -C "$repo" show "origin/$branch:$CONFIG_FILE" 2>/dev/null); then
+    log "$name: origin/$branch has no $CONFIG_FILE; skipping"
+    return
+  fi
+
+  local target
+  target=$(pending_sha "$name" "$repo" "$branch" "$(conf_get app_paths <<<"$conf")")
+  if [ -z "$target" ]; then
+    return
+  fi
+  if ! on_ac_power; then
+    log "$name: ${target:0:7} pending; waiting for the Mac to be plugged in"
+    return
+  fi
+  if ! phone_available; then
+    log "$name: ${target:0:7} pending; no iPhone reachable yet"
+    return
+  fi
+
+  log "$name: installing ${target:0:7}"
+  if ! build_and_install "$name" "$repo" "$target" "$(conf_get prepare <<<"$conf")" "$(conf_get install <<<"$conf")"; then
+    log "$name: install of ${target:0:7} failed; will retry next pass"
+    notify "Install of $name ${target:0:7} failed. See ~/.phone-installer/phone-installer.log"
+    return
+  fi
+  mkdir -p "$INSTALLED_DIR"
+  echo "$target" >"$INSTALLED_DIR/$name"
+  log "$name: installed ${target:0:7}"
+  notify "Installed $name ${target:0:7} on your iPhone."
+}
+
+# Takes the run lock, or fails if a live run holds it. A lock left by a run that died (the Mac lost power
+# mid-build) is taken over, so one crash can't stop installs for good.
+take_lock() {
+  if mkdir "$LOCK_DIR" 2>/dev/null; then
+    echo $$ >"$LOCK_DIR/pid"
+    return 0
+  fi
+  local holder
+  holder=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+  if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+    return 1
+  fi
+  echo $$ >"$LOCK_DIR/pid"
+}
+
+run() {
+  local only=${1:-}
+  if [ -n "$only" ] && [ ! -f "$APPS_DIR/$only" ]; then
+    die "$only isn't registered"
+  fi
+  mkdir -p "$HOME_DIR"
+  # Builds take minutes, so a pass can outlast the interval; the lock is the queue that keeps builds one at a time.
+  if ! take_lock; then
+    log "another pass is running; skipping"
+    return
+  fi
+  trap 'rm -rf "$LOCK_DIR"' EXIT
+
+  local had_apps=""
+  local name
+  for name in $(registered_apps); do
+    had_apps=1
+    if [ -n "$only" ] && [ "$name" != "$only" ]; then
+      continue
+    fi
+    # A subshell, so one app's unexpected error ends only its own check and the queue moves on.
+    set +e
+    (
+      set -e
+      run_app "$name"
+    )
+    local result=$?
+    set -e
+    if [ "$result" -ne 0 ]; then
+      log "$name: check failed (exit $result); will retry next pass"
+    fi
+  done
+
+  # Only after the last app's repo disappeared: a job that was just set up with nothing registered stays.
+  if [ -n "$had_apps" ] && [ -z "$(registered_apps)" ] && [ -x "$UNINSTALLER" ]; then
+    log "no apps left; uninstalling"
+    rm -rf "$LOCK_DIR"
+    trap - EXIT
+    exec "$UNINSTALLER"
+  fi
+}
+
+register() {
+  local given=${1:-}
+  [ -n "$given" ] || die "Usage: phone-installer register <path to an app repo>"
+  local repo
+  repo=$(git -C "$given" rev-parse --path-format=absolute --git-common-dir) || die "$given isn't a git repo"
+  repo=${repo%/.git}
+  [ -f "$repo/$CONFIG_FILE" ] || die "$repo has no $CONFIG_FILE at its root (see the phone-installer README)"
+
+  local conf name branch
+  conf=$(cat "$repo/$CONFIG_FILE")
+  name=$(conf_get name <<<"$conf")
+  branch=$(conf_get branch <<<"$conf")
+  branch=${branch:-main}
+  [[ "$name" =~ $NAME_PATTERN ]] || die "$CONFIG_FILE needs name= in lowercase letters, digits and dashes"
+  [ -n "$(conf_get app_paths <<<"$conf")" ] || die "$CONFIG_FILE needs app_paths="
+  [ -n "$(conf_get install <<<"$conf")" ] || die "$CONFIG_FILE needs install="
+
+  mkdir -p "$APPS_DIR"
+  printf 'repo=%s\nbranch=%s\n' "$repo" "$branch" >"$APPS_DIR/$name"
+  echo "Registered $name ($repo, branch $branch)."
+  if [ ! -f "$INSTALLED_DIR/$name" ]; then
+    echo "The next pass installs its latest build. If the phone already has it: phone-installer mark $name"
+  fi
+}
+
+unregister() {
+  local name=${1:-}
+  [ -n "$name" ] && [ -f "$APPS_DIR/$name" ] || die "${name:-<name>} isn't registered"
+  local repo tree="$BUILDS_DIR/$name"
+  repo=$(app_field "$name" repo)
+  if [ -d "$repo/.git" ] && [ -d "$tree" ]; then
+    git -C "$repo" worktree remove --force "$tree" 2>/dev/null || true
+  fi
+  if [ -d "$repo/.git" ]; then
+    git -C "$repo" worktree prune
+  fi
+  rm -rf "$tree" "$APPS_DIR/${name:?}" "$INSTALLED_DIR/${name:?}"
+  echo "Unregistered $name"
+}
+
+mark() {
+  local name=${1:-}
+  [ -n "$name" ] && [ -f "$APPS_DIR/$name" ] || die "${name:-<name>} isn't registered"
+  local repo branch sha
+  repo=$(app_field "$name" repo)
+  branch=$(app_field "$name" branch)
+  if [ -n "${2:-}" ]; then
+    sha=$(git -C "$repo" rev-parse --verify "$2^{commit}")
+  else
+    git -C "$repo" fetch --quiet origin "$branch"
+    sha=$(git -C "$repo" rev-parse "origin/$branch")
+  fi
+  mkdir -p "$INSTALLED_DIR"
+  echo "$sha" >"$INSTALLED_DIR/$name"
+  echo "Recorded that the phone has $name ${sha:0:7}"
+}
+
+status() {
+  local name
+  if [ -z "$(registered_apps)" ]; then
+    echo "No apps registered. Add one with: phone-installer register <repo>"
+  fi
+  for name in $(registered_apps); do
+    local repo branch
+    repo=$(app_field "$name" repo)
+    branch=$(app_field "$name" branch)
+    echo "$name  ($repo)"
+    if [ ! -d "$repo/.git" ]; then
+      echo "  Repo is gone; the next pass unregisters it"
+      continue
+    fi
+    local has="none recorded"
+    [ -f "$INSTALLED_DIR/$name" ] && has=$(git -C "$repo" log -1 --format='%h %s' "$(cat "$INSTALLED_DIR/$name")" 2>/dev/null || cat "$INSTALLED_DIR/$name")
+    echo "  Phone has:  $has"
+    git -C "$repo" fetch --quiet origin "$branch" || true
+    local conf target
+    conf=$(git -C "$repo" show "origin/$branch:$CONFIG_FILE" 2>/dev/null || true)
+    if [ -z "$conf" ]; then
+      echo "  Pending:    nothing; origin/$branch has no $CONFIG_FILE"
+    else
+      target=$(pending_sha "$name" "$repo" "$branch" "$(conf_get app_paths <<<"$conf")")
+      echo "  Pending:    ${target:+$(git -C "$repo" log -1 --format='%h %s' "$target")}${target:-nothing}"
+    fi
+    [ -d "$BUILDS_DIR/$name" ] && echo "  Build copy: $BUILDS_DIR/$name ($(du -sh "$BUILDS_DIR/$name" | cut -f1))"
+  done
+  echo
+  if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
+    echo "Job: loaded, every $((INTERVAL_SECONDS / 60)) min while awake (log: $LOG_FILE)"
+  else
+    echo "Job: not installed; run phone-installer setup from a checkout of the phone-installer repo"
+  fi
+}
+
+write_uninstaller() {
+  # Standalone on purpose: it must work after this repo and every app repo are deleted. The job is unloaded last,
+  # since unloading stops the job itself when it runs this on its own.
+  cat >"$UNINSTALLER" <<EOF
+#!/usr/bin/env bash
+# Removes everything phone-installer put on this Mac (listed in $HOME_DIR/README.md).
+set -u
+rm -f "$PLIST"
+for entry in "$APPS_DIR"/*; do
+  [ -f "\$entry" ] || continue
+  repo=\$(sed -n 's/^repo=//p' "\$entry")
+  if [ -d "\$repo/.git" ]; then
+    git -C "\$repo" worktree remove --force "$BUILDS_DIR/\$(basename "\$entry")" 2>/dev/null
+    git -C "\$repo" worktree prune
+  fi
+done
+rm -rf "$HOME_DIR"
+echo "Removed phone-installer and $HOME_DIR"
+launchctl bootout "gui/\$(id -u)/$LABEL" 2>/dev/null
+exit 0
+EOF
+  chmod +x "$UNINSTALLER"
+}
+
+setup() {
+  local source_dir
+  source_dir=$(cd "$(dirname "$0")" && pwd)
+  [ "$source_dir" != "$HOME_DIR" ] || die "Run setup from a checkout of the phone-installer repo, not from $HOME_DIR"
+
+  mkdir -p "$HOME_DIR" "$(dirname "$PLIST")"
+  cp "$source_dir/phone-installer" "$BIN"
+  chmod +x "$BIN"
+  cp "$source_dir/MAC_FOOTPRINT.md" "$HOME_DIR/README.md"
+  write_uninstaller
+
+  # launchd starts with a bare PATH; keep this shell's so node, npx and xcrun resolve as they do for you.
+  cat >"$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>$BIN</string><string>run</string></array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>$PATH</string>
+  </dict>
+  <key>StartInterval</key><integer>$INTERVAL_SECONDS</integer>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+  <key>StandardOutPath</key><string>$LOG_FILE</string>
+  <key>StandardErrorPath</key><string>$LOG_FILE</string>
+</dict>
+</plist>
+EOF
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$PLIST"
+  echo "Installed $LABEL: checks every $((INTERVAL_SECONDS / 60)) minutes while awake."
+  echo "Everything it keeps is in $HOME_DIR (see README.md there); remove it all with $UNINSTALLER"
+}
+
+uninstall() {
+  [ -x "$UNINSTALLER" ] || die "Not installed ($UNINSTALLER is missing)"
+  exec "$UNINSTALLER"
+}
+
+case "${1:-}" in
+  setup) setup ;;
+  register) register "${2:-}" ;;
+  unregister) unregister "${2:-}" ;;
+  status) status ;;
+  run) run "${2:-}" ;;
+  mark) mark "${2:-}" "${3:-}" ;;
+  log) tail -n 50 -f "$LOG_FILE" ;;
+  uninstall) uninstall ;;
+  *)
+    sed -n '12,20p' "$0" >&2
+    exit 2
+    ;;
+esac
