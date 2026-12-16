@@ -93,10 +93,12 @@ run_pass() {
 # --- setup and register
 make_app alpha "app phone-install.conf"
 make_app beta ". :(exclude)server"
-"$TOOL" setup >/dev/null
+PATH="$HOME/.claude/rm-guard/abc:$PATH" "$TOOL" setup >/dev/null
 check "setup copies the tool, readme and uninstaller" test -x "$PHONE_INSTALLER_HOME/phone-installer" -a -f "$PHONE_INSTALLER_HOME/README.md" -a -x "$PHONE_INSTALLER_HOME/uninstall.sh"
 check "setup writes the plist and loads it" grep -q "bootstrap" "$WORK/launchctl"
 check "the plist runs the copy in ~/.phone-installer" grep -q "$PHONE_INSTALLER_HOME/phone-installer" "$PHONE_INSTALLER_PLIST"
+check "the plist PATH drops an agent session's own folder" bash -c "! grep -q /.claude/ '$PHONE_INSTALLER_PLIST'"
+check "the plist PATH keeps the rest" grep -q "/usr/bin" "$PHONE_INSTALLER_PLIST"
 "$TOOL" register "$WORK/alpha" >/dev/null
 "$TOOL" register "$WORK/beta/app" >/dev/null
 check "register from a subfolder records the repo root" grep -qx "repo=$WORK/beta" "$PHONE_INSTALLER_HOME/apps/beta"
@@ -109,7 +111,8 @@ check "first pass installs alpha" test "$(installs alpha)" = 1
 check "first pass installs beta" test "$(installs beta)" = 1
 check "the prepare step ran in the build checkout" test -f "$PHONE_INSTALLER_HOME/builds/alpha/prepared"
 check "the installed commit is recorded" test "$(cat "$PHONE_INSTALLER_HOME/installed/alpha")" = "$(main_sha alpha)"
-check "the build copy is a worktree of the app repo" bash -c "git -C '$WORK/alpha' worktree list | grep -q builds/alpha"
+check "the build copy is the job's own clone of the remote" test "$(git -C "$PHONE_INSTALLER_HOME/builds/alpha" remote get-url origin)" = "$WORK/alpha.git"
+check "the app repo gets no worktree" bash -c "! git -C '$WORK/alpha' worktree list | grep -q builds"
 
 # --- nothing new, nothing built
 run_pass
@@ -161,23 +164,37 @@ git -C "$WORK/alpha" revert --no-edit HEAD >/dev/null && git -C "$WORK/alpha" pu
 run_pass
 check "the next pass retries and installs" test "$(installs alpha)" = 4
 
+# --- a pass never reads the registered repo (macOS keeps background jobs out of ~/Documents)
+commit_to beta app/screen.txt
+mv "$WORK/beta/.git" "$WORK/beta-git-hidden"
+run_pass
+check "installs while the registered repo can't be read" test "$(installs beta)" = 2
+mv "$WORK/beta-git-hidden" "$WORK/beta/.git"
+
+# --- a repo whose parent folder can't be listed isn't mistaken for a deleted one
+printf 'repo=%s\nremote=%s\nbranch=main\n' "$WORK/unlistable/beta" "$WORK/beta.git" >"$PHONE_INSTALLER_HOME/apps/gone-check"
+run_pass
+check "a repo under an unlistable folder isn't unregistered" test -f "$PHONE_INSTALLER_HOME/apps/gone-check"
+# It shares beta's remote and install command, so its own install counted as one of beta's.
+rm -rf "$PHONE_INSTALLER_HOME/apps/gone-check" "$PHONE_INSTALLER_HOME/builds/gone-check" "$PHONE_INSTALLER_HOME/installed/gone-check"
+
 # --- one app's unexpected error doesn't stop the queue
 commit_to beta app/screen.txt
-printf 'repo=%s\nbranch=no-such-branch\n' "$WORK/alpha" >"$PHONE_INSTALLER_HOME/apps/alpha"
+printf 'repo=%s\nremote=%s\nbranch=no-such-branch\n' "$WORK/alpha" "$WORK/alpha.git" >"$PHONE_INSTALLER_HOME/apps/alpha"
 run_pass
-check "beta still installs when alpha's check errors" test "$(installs beta)" = 2
-printf 'repo=%s\nbranch=main\n' "$WORK/alpha" >"$PHONE_INSTALLER_HOME/apps/alpha"
+check "beta still installs when alpha's check errors" test "$(installs beta)" = 4
+printf 'repo=%s\nremote=%s\nbranch=main\n' "$WORK/alpha" "$WORK/alpha.git" >"$PHONE_INSTALLER_HOME/apps/alpha"
 
 # --- a lock left by a dead run is taken over; a live one isn't
 commit_to beta app/screen.txt
 mkdir "$PHONE_INSTALLER_HOME/run.lock" && echo 999999 >"$PHONE_INSTALLER_HOME/run.lock/pid"
 run_pass
-check "a stale lock doesn't block installs" test "$(installs beta)" = 3
+check "a stale lock doesn't block installs" test "$(installs beta)" = 5
 commit_to beta app/screen.txt
 sleep 30 &
 mkdir "$PHONE_INSTALLER_HOME/run.lock" && echo $! >"$PHONE_INSTALLER_HOME/run.lock/pid"
 run_pass
-check "a live run's lock makes the pass skip" test "$(installs beta)" = 3
+check "a live run's lock makes the pass skip" test "$(installs beta)" = 5
 kill %1 && rm -rf "$PHONE_INSTALLER_HOME/run.lock"
 
 # --- status runs
@@ -189,7 +206,7 @@ run_pass
 check "a deleted repo is unregistered" test ! -e "$PHONE_INSTALLER_HOME/apps/beta" -a ! -e "$PHONE_INSTALLER_HOME/builds/beta"
 check "the tool stays while another app is registered" test -d "$PHONE_INSTALLER_HOME"
 "$TOOL" unregister alpha >/dev/null
-check "unregister removes the worktree from the app repo" bash -c "! git -C '$WORK/alpha' worktree list | grep -q builds/alpha"
+check "unregister removes the app's clone" test ! -e "$PHONE_INSTALLER_HOME/builds/alpha"
 "$TOOL" register "$WORK/alpha" >/dev/null
 run_pass
 rm -rf "$WORK/alpha"
@@ -201,13 +218,12 @@ check "losing the last repo uninstalls everything" test ! -e "$PHONE_INSTALLER_H
 run_pass
 check "a pass with no apps registered leaves the tool installed" test -d "$PHONE_INSTALLER_HOME"
 
-# --- the uninstaller removes build worktrees and works without the tool's repo
+# --- the uninstaller works without the tool's repo
 make_app gamma "app"
 "$TOOL" register "$WORK/gamma" >/dev/null
 run_pass
 "$PHONE_INSTALLER_HOME/uninstall.sh" >/dev/null
 check "uninstall removes ~/.phone-installer and the plist" test ! -e "$PHONE_INSTALLER_HOME" -a ! -e "$PHONE_INSTALLER_PLIST"
-check "uninstall removes the build worktree from the app repo" bash -c "! git -C '$WORK/gamma' worktree list | grep -q builds/gamma"
 check "uninstall unloads the job" grep -q "bootout" "$WORK/launchctl"
 
 echo

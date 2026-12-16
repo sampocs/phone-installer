@@ -67,11 +67,15 @@ For the commands below, either use the full path `~/.phone-installer/phone-insta
 
 ## How it behaves
 
+- It builds from its own clone of each app's GitHub remote in `~/.phone-installer/builds/`, never from your checkout.
+  macOS won't let a background job read `~/Documents`, so it never needs Full Disk Access, and your checkout's branch
+  or uncommitted edits never leak into a phone build.
+
 - Builds only on AC power, and only when an iPhone is connected or reachable over Wi-Fi.
 - A failed build isn't recorded, so the next pass retries it; you get a notification pointing at the log.
 - A lock keeps passes from overlapping. A lock left by a pass that died (the Mac lost power mid-build) is taken over.
-- If an app's repo is deleted, the next pass unregisters it and deletes its build copy. When the last app goes, the
-  tool uninstalls itself.
+- If an app's repo is deleted, the next pass unregisters it and deletes its build copy. A folder macOS won't let it
+  look into never counts as deleted. When the last app goes, the tool uninstalls itself.
 
 ## Tests
 

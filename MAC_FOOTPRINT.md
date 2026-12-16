@@ -19,5 +19,5 @@ Each app keeps its own `MAC_FOOTPRINT.md` for what the app itself puts on the Ma
 | What | Where | Size | Remove |
 | --- | --- | --- | --- |
 | The job's own copy of the script, its log, the uninstaller and this list | `~/.phone-installer/` | Under 1 MB | `~/.phone-installer/uninstall.sh` |
-| Registered apps (`apps/<name>`: where the repo is) and the commit the phone has (`installed/<name>`) | `~/.phone-installer/apps/`, `~/.phone-installer/installed/` | Tiny | `phone-installer unregister <name>`, or the uninstaller |
-| One build checkout per app (a git worktree of its repo, with node_modules and the iOS build) | `~/.phone-installer/builds/<name>/` | About 2 to 3 GB each | `phone-installer unregister <name>`, or the uninstaller. Both also remove the worktree from the app repo's `git worktree list` |
+| Registered apps (`apps/<name>`: where the repo is and its GitHub remote) and the commit the phone has (`installed/<name>`) | `~/.phone-installer/apps/`, `~/.phone-installer/installed/` | Tiny | `phone-installer unregister <name>`, or the uninstaller |
+| The job's own clone of each app (with node_modules and the iOS build) | `~/.phone-installer/builds/<name>/` | About 2 to 3 GB each | `phone-installer unregister <name>`, or the uninstaller |

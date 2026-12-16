@@ -4,8 +4,9 @@
 # the phone doesn't have yet. If the Mac is on power and the phone is reachable, it builds that commit and installs
 # it, one app at a time, so several merges never mean several iOS builds at once.
 #
-# Each app describes itself in a phone-install.conf at its repo root (see README.md); registering an app only
-# records where its repo lives on this Mac. Everything the tool keeps is in ~/.phone-installer, apart from the
+# Each app describes itself in a phone-install.conf at its repo root (see README.md); registering an app records
+# where its repo lives on this Mac and its GitHub remote. The job builds from its own clone of that remote, never from
+# the repo itself, because macOS doesn't let background jobs read ~/Documents, where the repos live. Everything the tool keeps is in ~/.phone-installer, apart from the
 # launchd plist, which must live in ~/Library/LaunchAgents. ~/.phone-installer/uninstall.sh removes it all and works
 # without this repo or any app repo.
 #
@@ -28,11 +29,11 @@ PLIST="${PHONE_INSTALLER_PLIST:-$HOME/Library/LaunchAgents/$LABEL.plist}"
 # The job runs this copy, so pulling or deleting the repo checkout can't change a run under it.
 BIN="$HOME_DIR/phone-installer"
 UNINSTALLER="$HOME_DIR/uninstall.sh"
-# One file per app: repo=<path> and branch=<branch>.
+# One file per app: repo=<path>, remote=<url> and branch=<branch>.
 APPS_DIR="$HOME_DIR/apps"
 # One file per app holding the commit the phone has. Apps' own install scripts write here too, so manual installs count.
 INSTALLED_DIR="$HOME_DIR/installed"
-# One git worktree per app, kept between builds so node_modules and the Xcode build are reused.
+# The job's own clone of each app, kept between builds so node_modules and the Xcode build are reused.
 BUILDS_DIR="$HOME_DIR/builds"
 LOCK_DIR="$HOME_DIR/run.lock"
 LOG_FILE="$HOME_DIR/phone-installer.log"
@@ -97,54 +98,63 @@ pending_sha() {
   git -C "$repo" rev-parse "origin/$branch"
 }
 
-# Builds and installs one commit. Every step is checked by hand: errexit doesn't apply inside an `if` condition.
+# Checks out one commit in the app's clone, then prepares and installs it. Every step is checked by hand: errexit
+# doesn't apply inside an `if` condition.
 build_and_install() {
-  local name=$1 repo=$2 target=$3 prepare=$4 install=$5
-  local tree="$BUILDS_DIR/$name"
-
-  # A tree whose worktree link died (the repo was re-cloned to the same path) can't be reused.
-  if [ -d "$tree" ] && ! git -C "$tree" rev-parse --git-dir >/dev/null 2>&1; then
-    rm -rf "$tree"
-  fi
-  if [ ! -d "$tree" ]; then
-    mkdir -p "$BUILDS_DIR"
-    git -C "$repo" worktree prune
-    git -C "$repo" worktree add --quiet --detach "$tree" "$target" || return 1
-  fi
-  git -C "$tree" checkout --quiet --detach --force "$target" || return 1
-
+  local clone=$1 target=$2 prepare=$3 install=$4
+  git -C "$clone" checkout --quiet --detach --force "$target" || return 1
   if [ -n "$prepare" ]; then
-    (cd "$tree" && bash -c "$prepare") || return 1
+    (cd "$clone" && bash -c "$prepare") || return 1
   fi
-  (cd "$tree" && bash -c "$install") || return 1
+  (cd "$clone" && bash -c "$install") || return 1
+}
+
+# True only when the repo is surely deleted: its folder is missing and its parent can be listed. A parent that can't
+# be listed (macOS privacy protection) says nothing, so it never unregisters an app.
+repo_gone() {
+  local repo=$1
+  [ ! -e "$repo" ] && ls "$(dirname "$repo")" >/dev/null 2>&1
+}
+
+# Makes sure the app's clone exists and has the remote's latest branch.
+refresh_clone() {
+  local name=$1 remote=$2 branch=$3
+  local clone="$BUILDS_DIR/$name"
+  if [ ! -d "$clone/.git" ]; then
+    rm -rf "$clone"
+    mkdir -p "$BUILDS_DIR"
+    git clone --quiet --no-checkout "$remote" "$clone" || return 1
+  fi
+  git -C "$clone" fetch --quiet origin "$branch"
 }
 
 run_app() {
   local name=$1
-  local repo branch
+  local repo remote branch clone="$BUILDS_DIR/$name"
   repo=$(app_field "$name" repo)
+  remote=$(app_field "$name" remote)
   branch=$(app_field "$name" branch)
 
   # A Mac that no longer has the repo shouldn't keep building it.
-  if [ ! -d "$repo/.git" ]; then
+  if repo_gone "$repo"; then
     log "$name: $repo is gone; unregistering it"
     notify "The $name repo is gone, so its phone installs were removed."
     unregister "$name"
     return
   fi
 
-  if ! git -C "$repo" fetch --quiet origin "$branch"; then
-    log "$name: fetch failed; will retry next pass"
+  if ! refresh_clone "$name" "$remote" "$branch"; then
+    log "$name: fetching $remote failed; will retry next pass"
     return
   fi
   local conf
-  if ! conf=$(git -C "$repo" show "origin/$branch:$CONFIG_FILE" 2>/dev/null); then
+  if ! conf=$(git -C "$clone" show "origin/$branch:$CONFIG_FILE" 2>/dev/null); then
     log "$name: origin/$branch has no $CONFIG_FILE; skipping"
     return
   fi
 
   local target
-  target=$(pending_sha "$name" "$repo" "$branch" "$(conf_get app_paths <<<"$conf")")
+  target=$(pending_sha "$name" "$clone" "$branch" "$(conf_get app_paths <<<"$conf")")
   if [ -z "$target" ]; then
     return
   fi
@@ -158,7 +168,7 @@ run_app() {
   fi
 
   log "$name: installing ${target:0:7}"
-  if ! build_and_install "$name" "$repo" "$target" "$(conf_get prepare <<<"$conf")" "$(conf_get install <<<"$conf")"; then
+  if ! build_and_install "$clone" "$target" "$(conf_get prepare <<<"$conf")" "$(conf_get install <<<"$conf")"; then
     log "$name: install of ${target:0:7} failed; will retry next pass"
     notify "Install of $name ${target:0:7} failed. See ~/.phone-installer/phone-installer.log"
     return
@@ -234,7 +244,8 @@ register() {
   repo=${repo%/.git}
   [ -f "$repo/$CONFIG_FILE" ] || die "$repo has no $CONFIG_FILE at its root (see the phone-installer README)"
 
-  local conf name branch
+  local conf name branch remote
+  remote=$(git -C "$repo" remote get-url origin) || die "$repo has no origin remote to build from"
   conf=$(cat "$repo/$CONFIG_FILE")
   name=$(conf_get name <<<"$conf")
   branch=$(conf_get branch <<<"$conf")
@@ -245,8 +256,8 @@ register() {
 
   # The installed folder exists from here on, so the app's own install script can record manual installs.
   mkdir -p "$APPS_DIR" "$INSTALLED_DIR"
-  printf 'repo=%s\nbranch=%s\n' "$repo" "$branch" >"$APPS_DIR/$name"
-  echo "Registered $name ($repo, branch $branch)."
+  printf 'repo=%s\nremote=%s\nbranch=%s\n' "$repo" "$remote" "$branch" >"$APPS_DIR/$name"
+  echo "Registered $name ($remote, branch $branch)."
   if [ ! -f "$INSTALLED_DIR/$name" ]; then
     echo "The next pass installs its latest build. If the phone already has it: phone-installer mark $name"
   fi
@@ -255,29 +266,31 @@ register() {
 unregister() {
   local name=${1:-}
   [ -n "$name" ] && [ -f "$APPS_DIR/$name" ] || die "${name:-<name>} isn't registered"
-  local repo tree="$BUILDS_DIR/$name"
-  repo=$(app_field "$name" repo)
-  if [ -d "$repo/.git" ] && [ -d "$tree" ]; then
-    git -C "$repo" worktree remove --force "$tree" 2>/dev/null || true
-  fi
-  if [ -d "$repo/.git" ]; then
-    git -C "$repo" worktree prune
-  fi
-  rm -rf "$tree" "$APPS_DIR/${name:?}" "$INSTALLED_DIR/${name:?}"
+  rm -rf "${BUILDS_DIR:?}/${name:?}" "$APPS_DIR/${name:?}" "$INSTALLED_DIR/${name:?}"
   echo "Unregistered $name"
+}
+
+# The git dir that status and mark read: the job's clone once it exists, else the registered repo.
+git_dir_for() {
+  local name=$1
+  if [ -d "$BUILDS_DIR/$name/.git" ]; then
+    echo "$BUILDS_DIR/$name"
+    return
+  fi
+  app_field "$name" repo
 }
 
 mark() {
   local name=${1:-}
   [ -n "$name" ] && [ -f "$APPS_DIR/$name" ] || die "${name:-<name>} isn't registered"
-  local repo branch sha
-  repo=$(app_field "$name" repo)
+  local dir branch sha
+  dir=$(git_dir_for "$name")
   branch=$(app_field "$name" branch)
   if [ -n "${2:-}" ]; then
-    sha=$(git -C "$repo" rev-parse --verify "$2^{commit}")
+    sha=$(git -C "$dir" rev-parse --verify "$2^{commit}")
   else
-    git -C "$repo" fetch --quiet origin "$branch"
-    sha=$(git -C "$repo" rev-parse "origin/$branch")
+    git -C "$dir" fetch --quiet origin "$branch"
+    sha=$(git -C "$dir" rev-parse "origin/$branch")
   fi
   mkdir -p "$INSTALLED_DIR"
   echo "$sha" >"$INSTALLED_DIR/$name"
@@ -290,25 +303,26 @@ status() {
     echo "No apps registered. Add one with: phone-installer register <repo>"
   fi
   for name in $(registered_apps); do
-    local repo branch
+    local repo branch dir
     repo=$(app_field "$name" repo)
     branch=$(app_field "$name" branch)
+    dir=$(git_dir_for "$name")
     echo "$name  ($repo)"
-    if [ ! -d "$repo/.git" ]; then
+    if repo_gone "$repo"; then
       echo "  Repo is gone; the next pass unregisters it"
       continue
     fi
     local has="none recorded"
-    [ -f "$INSTALLED_DIR/$name" ] && has=$(git -C "$repo" log -1 --format='%h %s' "$(cat "$INSTALLED_DIR/$name")" 2>/dev/null || cat "$INSTALLED_DIR/$name")
+    [ -f "$INSTALLED_DIR/$name" ] && has=$(git -C "$dir" log -1 --format='%h %s' "$(cat "$INSTALLED_DIR/$name")" 2>/dev/null || cat "$INSTALLED_DIR/$name")
     echo "  Phone has:  $has"
-    git -C "$repo" fetch --quiet origin "$branch" || true
+    git -C "$dir" fetch --quiet origin "$branch" || true
     local conf target
-    conf=$(git -C "$repo" show "origin/$branch:$CONFIG_FILE" 2>/dev/null || true)
+    conf=$(git -C "$dir" show "origin/$branch:$CONFIG_FILE" 2>/dev/null || true)
     if [ -z "$conf" ]; then
       echo "  Pending:    nothing; origin/$branch has no $CONFIG_FILE"
     else
-      target=$(pending_sha "$name" "$repo" "$branch" "$(conf_get app_paths <<<"$conf")")
-      echo "  Pending:    ${target:+$(git -C "$repo" log -1 --format='%h %s' "$target")}${target:-nothing}"
+      target=$(pending_sha "$name" "$dir" "$branch" "$(conf_get app_paths <<<"$conf")")
+      echo "  Pending:    ${target:+$(git -C "$dir" log -1 --format='%h %s' "$target")}${target:-nothing}"
     fi
     [ -d "$BUILDS_DIR/$name" ] && echo "  Build copy: $BUILDS_DIR/$name ($(du -sh "$BUILDS_DIR/$name" | cut -f1))"
   done
@@ -328,14 +342,6 @@ write_uninstaller() {
 # Removes everything phone-installer put on this Mac (listed in $HOME_DIR/README.md).
 set -u
 rm -f "$PLIST"
-for entry in "$APPS_DIR"/*; do
-  [ -f "\$entry" ] || continue
-  repo=\$(sed -n 's/^repo=//p' "\$entry")
-  if [ -d "\$repo/.git" ]; then
-    git -C "\$repo" worktree remove --force "$BUILDS_DIR/\$(basename "\$entry")" 2>/dev/null
-    git -C "\$repo" worktree prune
-  fi
-done
 rm -rf "$HOME_DIR"
 echo "Removed phone-installer and $HOME_DIR"
 launchctl bootout "gui/\$(id -u)/$LABEL" 2>/dev/null
@@ -355,7 +361,10 @@ setup() {
   cp "$source_dir/MAC_FOOTPRINT.md" "$HOME_DIR/README.md"
   write_uninstaller
 
-  # launchd starts with a bare PATH; keep this shell's so node, npx and xcrun resolve as they do for you.
+  # launchd starts with a bare PATH; keep this shell's so node, npx and xcrun resolve as they do for you, minus
+  # temporary folders (an agent session's own folder, $TMPDIR) that won't exist later.
+  local job_path
+  job_path=$(tr ':' '\n' <<<"$PATH" | grep -vE '/\.claude/|^/private/var/folders/|^/var/folders/|^/tmp/' | paste -sd: -)
   cat >"$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -366,7 +375,7 @@ setup() {
   <array><string>$BIN</string><string>run</string></array>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>PATH</key><string>$PATH</string>
+    <key>PATH</key><string>$job_path</string>
   </dict>
   <key>StartInterval</key><integer>$INTERVAL_SECONDS</integer>
   <key>RunAtLoad</key><true/>
