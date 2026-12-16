@@ -99,6 +99,7 @@ check "setup writes the plist and loads it" grep -q "bootstrap" "$WORK/launchctl
 check "the plist runs the copy in ~/.phone-installer" grep -q "$PHONE_INSTALLER_HOME/phone-installer" "$PHONE_INSTALLER_PLIST"
 check "the plist PATH drops an agent session's own folder" bash -c "! grep -q /.claude/ '$PHONE_INSTALLER_PLIST'"
 check "the plist PATH keeps the rest" grep -q "/usr/bin" "$PHONE_INSTALLER_PLIST"
+check "the plist sets a UTF-8 locale for CocoaPods" grep -q "<key>LANG</key><string>en_US.UTF-8" "$PHONE_INSTALLER_PLIST"
 "$TOOL" register "$WORK/alpha" >/dev/null
 "$TOOL" register "$WORK/beta/app" >/dev/null
 check "register from a subfolder records the repo root" grep -qx "repo=$WORK/beta" "$PHONE_INSTALLER_HOME/apps/beta"

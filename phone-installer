@@ -376,6 +376,9 @@ setup() {
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key><string>$job_path</string>
+    <!-- launchd sets no locale, and CocoaPods refuses to run without UTF-8. -->
+    <key>LANG</key><string>en_US.UTF-8</string>
+    <key>LC_ALL</key><string>en_US.UTF-8</string>
   </dict>
   <key>StartInterval</key><integer>$INTERVAL_SECONDS</integer>
   <key>RunAtLoad</key><true/>
