@@ -99,6 +99,7 @@ check "the plist runs the copy in ~/.phone-installer" grep -q "$PHONE_INSTALLER_
 "$TOOL" register "$WORK/alpha" >/dev/null
 "$TOOL" register "$WORK/beta/app" >/dev/null
 check "register from a subfolder records the repo root" grep -qx "repo=$WORK/beta" "$PHONE_INSTALLER_HOME/apps/beta"
+check "register makes the folder apps' own scripts record manual installs in" test -d "$PHONE_INSTALLER_HOME/installed"
 check "register refuses a repo without a config" bash -c "! '$TOOL' register '$WORK' 2>/dev/null"
 
 # --- first pass installs both, one after the other

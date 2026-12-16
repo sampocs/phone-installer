@@ -243,7 +243,8 @@ register() {
   [ -n "$(conf_get app_paths <<<"$conf")" ] || die "$CONFIG_FILE needs app_paths="
   [ -n "$(conf_get install <<<"$conf")" ] || die "$CONFIG_FILE needs install="
 
-  mkdir -p "$APPS_DIR"
+  # The installed folder exists from here on, so the app's own install script can record manual installs.
+  mkdir -p "$APPS_DIR" "$INSTALLED_DIR"
   printf 'repo=%s\nbranch=%s\n' "$repo" "$branch" >"$APPS_DIR/$name"
   echo "Registered $name ($repo, branch $branch)."
   if [ ! -f "$INSTALLED_DIR/$name" ]; then
