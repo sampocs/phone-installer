@@ -4,7 +4,8 @@
 set -euo pipefail
 
 TOOL="$(cd "$(dirname "$0")/.." && pwd)/phone-installer"
-WORK=$(mktemp -d)
+# Resolved, since macOS temp folders sit behind the /var -> /private/var symlink and git reports real paths.
+WORK=$(cd "$(mktemp -d)" && pwd -P)
 trap 'rm -rf "$WORK"' EXIT
 
 export HOME="$WORK/home"
