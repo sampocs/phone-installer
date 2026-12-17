@@ -382,8 +382,9 @@ setup() {
   </dict>
   <key>StartInterval</key><integer>$INTERVAL_SECONDS</integer>
   <key>RunAtLoad</key><true/>
-  <key>ProcessType</key><string>Background</string>
-  <key>LowPriorityIO</key><true/>
+  <!-- Standard, not Background: macOS keeps Background jobs on the efficiency cores, which made a Release build
+       take about 30 minutes instead of a few. Builds only start on AC power anyway. -->
+  <key>ProcessType</key><string>Standard</string>
   <key>StandardOutPath</key><string>$LOG_FILE</string>
   <key>StandardErrorPath</key><string>$LOG_FILE</string>
 </dict>
