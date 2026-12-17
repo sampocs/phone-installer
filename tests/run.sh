@@ -26,7 +26,9 @@ echo "Now drawing from '\$(cat "$POWER_FILE")'"
 EOF
 cat >"$STUBS/xcrun" <<EOF
 #!/usr/bin/env bash
-echo "Sam's iPhone   iPhone   00000000-0000-0000-0000-000000000000   \$(cat "$PHONE_FILE")   iPhone 16"
+# Xcode 27's layout: a simulator that is always available, and the phone by UDID with the state under test.
+echo "iPhone 17 Pro   11111111-2222-3333-4444-555555555555   available   iPhone 17 Pro   simulator"
+echo "Sam's iPhone   00008160-000C7D343688000A (UDID)   \$(cat "$PHONE_FILE")   iPhone 18 Pro (iPhone19,2)   physical"
 EOF
 cat >"$STUBS/osascript" <<EOF
 #!/usr/bin/env bash

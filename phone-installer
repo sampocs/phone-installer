@@ -74,8 +74,8 @@ on_ac_power() {
 }
 
 phone_available() {
-  # Whole words, since "unavailable" contains "available".
-  grep iPhone <<<"$(xcrun devicectl list devices 2>/dev/null)" | grep -wE "connected|available" >/dev/null
+  # Physical devices only (Xcode 27 lists simulators too), and whole words, since "unavailable" contains "available".
+  grep -w physical <<<"$(xcrun devicectl list devices 2>/dev/null)" | grep iPhone | grep -wE "connected|available" >/dev/null
 }
 
 # Prints origin/<branch> when the phone lacks the newest commit touching the app's paths; nothing otherwise.
