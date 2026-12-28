@@ -52,7 +52,8 @@ esac
 EOF
 stub docker <<EOF
 case "\$1 \$3" in
-  "ps "*) echo archie-postgres-1 ;;
+  "ps "*) [ ! -e "$WORK/docker-down" ] && echo archie-postgres-1 ;;
+  "inspect "*) echo "$WORKTREES/mounted/docker/postgres-init" ;;
   *psql) cat "$WORK/databases" ;;
   *dropdb) echo "\${!#}" >>"$WORK/dropped" ;;
 esac
@@ -76,9 +77,12 @@ check() {
 }
 gone() { [ ! -e "$1" ]; }
 
+days_ago() {
+  date -d "$1 days ago" +%Y%m%d%H%M 2>/dev/null || date -v-"$1"d +%Y%m%d%H%M
+}
 # Makes everything in $1 look untouched for ten days.
 age() {
-  find "$1" -exec touch -h -t "$(date -d '10 days ago' +%Y%m%d%H%M 2>/dev/null || date -v-10d +%Y%m%d%H%M)" {} +
+  find "$1" -exec touch -h -t "$(days_ago 10)" {} +
 }
 cleanup() {
   "$TOOL" "$@" >"$WORK/last.log" 2>&1 || echo "exit $?" >>"$WORK/last.log"
@@ -89,8 +93,9 @@ cleanup() {
 git init -q --bare -b main "$WORK/archie.git"
 git clone -q "$WORK/archie.git" "$REPO" 2>/dev/null
 printf '[worktrees]\n\tdir = ~/.worktrees/archie\n' >"$REPO/.gtrconfig"
-echo .env >"$REPO/.gitignore"
+printf '.env\n.data/\nnode_modules/\n' >"$REPO/.gitignore"
 mkdir "$REPO/app" && echo '  bundleIdentifier: "com.sampocs.archie",' >"$REPO/app/app.config.ts"
+touch "$REPO/docker-compose.yml"
 git -C "$REPO" add -A && git -C "$REPO" commit -qm first && git -C "$REPO" push -q origin main
 
 # $1 name, $2 pull request number: a worktree with one commit of its own, pushed as that pull request.
@@ -114,11 +119,21 @@ make_worktree closed 7
 make_worktree local-commit 8
 echo more >"$WORKTREES/local-commit/more.txt"
 git -C "$WORKTREES/local-commit" add -A && git -C "$WORKTREES/local-commit" commit -qm more
+make_worktree edited-env 9
+make_worktree local-data 10
+mkdir "$WORKTREES/local-data/.data" && echo rows >"$WORKTREES/local-data/.data/db"
+make_worktree mounted 11
+mkdir "$WORKTREES/merged/node_modules" && echo built >"$WORKTREES/merged/node_modules/a.js"
 git -C "$REPO" worktree add -q -b on-main "$WORKTREES/on-main" main
 mkdir "$WORKTREES/notes" && echo hi >"$WORKTREES/notes/a.txt"
 printf '1\tmerged\n2\topen\n3\tmerged\n4\tmerged\n5\tmerged\n6\tmerged\n7\tclosed\n8\tmerged\n99\tmerged\n' >"$WORK/pulls"
+printf '%s\tmerged\n' 9 10 11 >>"$WORK/pulls"
 echo "n$WORKTREES/running/app" >"$WORK/in-use"
 age "$WORKTREES"
+# Changed after the worktree was made, but long enough ago that it isn't "recent".
+for file in edited-env/.env local-data/.data/db merged/node_modules/a.js; do
+  touch -t "$(days_ago 5)" "$WORKTREES/$file"
+done
 touch "$WORKTREES/recent/feature.txt"
 
 git clone -q --no-checkout "$WORK/archie.git" "$PHONE_INSTALLER_HOME/builds/archie"
@@ -177,6 +192,11 @@ check "a dry run deletes nothing" test -d "$WORKTREES/merged" -a -d "$DERIVED/Ar
   -a -f "$WORK/tmp/archie-backend.log" -a ! -e "$WORK/dropped"
 check "a dry run doesn't count as a cleanup" test ! -e "$STATE/archie"
 
+touch "$WORK/docker-down"
+cleanup dry-run
+check "with Docker off, a worktree it might be using stays" grep -q "keep   $WORKTREES/merged: a Docker" "$WORK/last.log"
+rm "$WORK/docker-down"
+
 echo $(($(date +%s) + 60)) >"$STATE/archie"
 cleanup run
 check "an app without commits since its last cleanup is skipped" test -d "$WORKTREES/merged" -a -d "$DERIVED/Archie-main"
@@ -210,7 +230,7 @@ mv "$WORK/hidden-documents" "$HOME/Documents"
 
 check "a merged worktree is deleted" gone "$WORKTREES/merged"
 check "a worktree with nothing beyond main is deleted" gone "$WORKTREES/on-main"
-for name in open unpushed uncommitted untracked recent running closed local-commit notes; do
+for name in open unpushed uncommitted untracked recent running closed local-commit notes edited-env local-data mounted; do
   check "kept: the $name worktree" test -e "$WORKTREES/$name"
 done
 check "a deleted worktree's branch survives" git -C "$REPO" rev-parse -q --verify merged
@@ -230,7 +250,7 @@ check "an old temp file goes" gone "$WORK/tmp/archie-backend.log"
 check "new, unrelated and git temp files stay" \
   test -e "$WORK/tmp/archie-new.log" -a -e "$WORK/tmp/archiemedes.log" -a -e "$WORK/tmp/archie-clone"
 check "the notification says what was freed and kept" \
-  grep -q "Freed .* after archie. Kept 5 worktree" "$WORK/notifications"
+  grep -q "Freed .* after archie. Kept 7 worktree" "$WORK/notifications"
 
 cleanup scheduled
 check "the same Sunday it doesn't run twice" test ! -s "$WORK/last.log"

@@ -31,9 +31,14 @@ WORKTREE_IDLE_DAYS=3
 SIMULATOR_IDLE_DAYS=3
 DATABASE_IDLE_DAYS=3
 BUILD_IDLE_DAYS=7
+# A day of Maestro runs can leave several GB, so recordings go sooner than other temp files.
+RECORDING_IDLE_DAYS=3
 TEMP_IDLE_DAYS=7
 FETCH_ATTEMPTS="${MAC_CLEANUP_FETCH_ATTEMPTS:-10}"
 FETCH_WAIT_SECONDS=30
+
+# Files git ignores that installs, builds and test runs make again, by name.
+REBUILDABLE='^(node_modules|\.venv|venv|\.expo|expo-env\.d\.ts|ios|android|Pods|build|dist|coverage|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.DS_Store|.*\.egg-info|.*\.pyc|.*\.tsbuildinfo)$'
 
 DRY_RUN=""
 WORK=""
@@ -177,6 +182,51 @@ worktree_tree() {
   rm -rf "$scratch"
 }
 
+# True when a file git ignores (an edited .env, local data) was changed after the worktree was made, so the worktree may
+# hold the only copy. The .env files copied in while making it are older than that, and rebuildable files don't count.
+# Its .git file is written once, when the worktree is made; the ten minutes cover copying and installing.
+has_local_files() {
+  local clone=$1 worktree=$2 entry
+  perl -e 'open(F, ">", $ARGV[1]) or die; close F; $t = (stat $ARGV[0])[9] + 600; utime($t, $t, $ARGV[1]) or die' \
+    "$worktree/.git" "$WORK/made" || return 0
+  (
+    export GIT_DIR="$clone/.git" GIT_WORK_TREE="$worktree" GIT_INDEX_FILE="$WORK/no-index"
+    cd "$worktree" && git ls-files -z --others --ignored --exclude-standard --directory
+  ) >"$WORK/ignored" || return 0
+  while IFS= read -r -d '' entry; do
+    if [[ "$(basename "$entry")" =~ $REBUILDABLE ]]; then
+      continue
+    fi
+    if [ -n "$(find "$worktree/$entry" -newer "$WORK/made" ! -type d -print -quit 2>&1)" ]; then
+      return 0
+    fi
+  done <"$WORK/ignored"
+  return 1
+}
+
+# True when a Docker container uses files from $1, or Docker can't say and the worktree has a compose file. Archie's
+# Postgres keeps using a folder of whichever worktree first started it.
+mounted_in_docker() {
+  if [ ! -e "$WORK/mounts" ]; then
+    return "$([ -e "$1/docker-compose.yml" ] && echo 0 || echo 1)"
+  fi
+  awk -v folder="$1" '$0 == folder || index($0, folder "/") == 1 { found = 1 } END { exit !found }' "$WORK/mounts"
+}
+
+# Writes the folders Docker containers use, stopped ones included, to $WORK/mounts; no file when Docker can't say.
+list_mounts() {
+  local containers
+  containers=$(docker ps -aq 2>/dev/null) || return 0
+  if [ -z "$containers" ]; then
+    : >"$WORK/mounts"
+    return
+  fi
+  # shellcheck disable=SC2086 # one argument per container
+  if docker inspect --format '{{range .Mounts}}{{println .Source}}{{end}}' $containers >"$WORK/mounts.new" 2>/dev/null; then
+    mv "$WORK/mounts.new" "$WORK/mounts"
+  fi
+}
+
 # A worktree goes only when its files are exactly those of a commit that is on main or in a merged pull request, so
 # everything in it is already on GitHub. Its branch and stashes stay in the main checkout either way.
 clean_worktrees() {
@@ -204,6 +254,11 @@ clean_worktrees() {
     elif ! grep -qx "$tree" "$trees.finished"; then
       keep "$worktree" "has work that isn't on main or in a merged pull request"
       echo "$worktree" >>"$WORK/unfinished"
+    elif has_local_files "$clone" "$worktree"; then
+      keep "$worktree" "has a changed file that git ignores, such as .env"
+      echo "$worktree" >>"$WORK/unfinished"
+    elif mounted_in_docker "$worktree"; then
+      keep "$worktree" "a Docker container uses it, or Docker isn't running to ask"
     else
       delete_path "$worktree" "$dir"
       echo "$worktree" >>"$WORK/deleted-worktrees"
@@ -335,7 +390,7 @@ clean_recordings() {
   [ -n "$bundle_ids" ] || return 0
   for recording in "$RECORDINGS"/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_*; do
     [ -d "$recording" ] || continue
-    if idle_for "$recording" "$TEMP_IDLE_DAYS" &&
+    if idle_for "$recording" "$RECORDING_IDLE_DAYS" &&
       grep -rqwF --include='*.json' --include='*.log' --include='*.yaml' -e "$bundle_ids" "$recording"; then
       delete_path "$recording" "$RECORDINGS"
     fi
@@ -416,7 +471,7 @@ report() {
 clean_up() {
   local now name result
   now=$(date +%s)
-  mkdir -p "$STATE_DIR"
+  [ -n "$DRY_RUN" ] || mkdir -p "$STATE_DIR"
   WORK=$(mktemp -d)
   trap 'rm -rf "$WORK"' EXIT
   : >"$WORK/freed"
@@ -430,6 +485,7 @@ clean_up() {
     return 1
   fi
 
+  list_mounts
   for name in $(registered_apps); do
     # A subshell, so one app's unexpected error ends only its own cleanup.
     set +e

@@ -86,11 +86,11 @@ with no commits on any branch since their last cleanup, and does nothing when no
 
 | What | Only when |
 | --- | --- |
-| Git worktrees in the app's `.gtrconfig` folder | Every file matches a commit on main or in a merged pull request, nothing changed for 3 days, no program runs in it, and it isn't an open pull request's |
+| Git worktrees in the app's `.gtrconfig` folder | Every file matches a commit on main or in a merged pull request, no file git ignores (such as `.env`) was changed in it, nothing changed for 3 days, no program or Docker container uses it, and it isn't an open pull request's |
 | Xcode builds (`DerivedData`) | Their worktree is gone, or they are the main checkout's and unused for 7 days. Skipped while Xcode is running |
 | `Archie <worktree>` simulators | Their worktree is gone, they are shut down, and unused for 3 days |
 | Archie's per-worktree Postgres databases | Their worktree is gone, nothing is connected, and they are over 3 days old. Never `archie` or `archie_test` |
-| Maestro recordings | Over 7 days old and they name the app's bundle id |
+| Maestro recordings | Over 3 days old and they name the app's bundle id |
 | `<app>-*` files in `/tmp` and `$TMPDIR` | Unchanged for 7 days, with no git checkout inside |
 
 Anything it can't check is kept and logged. It never touches phone-installer's build copies, other projects' files,
