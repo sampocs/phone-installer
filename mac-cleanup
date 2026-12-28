@@ -189,10 +189,8 @@ has_local_files() {
   local clone=$1 worktree=$2 entry
   perl -e 'open(F, ">", $ARGV[1]) or die; close F; $t = (stat $ARGV[0])[9] + 600; utime($t, $t, $ARGV[1]) or die' \
     "$worktree/.git" "$WORK/made" || return 0
-  (
-    export GIT_DIR="$clone/.git" GIT_WORK_TREE="$worktree" GIT_INDEX_FILE="$WORK/no-index"
-    cd "$worktree" && git ls-files -z --others --ignored --exclude-standard --directory
-  ) >"$WORK/ignored" || return 0
+  GIT_INDEX_FILE="$WORK/no-index" git -C "$worktree" --git-dir="$clone/.git" --work-tree="$worktree" \
+    ls-files -z --others --ignored --exclude-standard --directory >"$WORK/ignored" || return 0
   while IFS= read -r -d '' entry; do
     if [[ "$(basename "$entry")" =~ $REBUILDABLE ]]; then
       continue
