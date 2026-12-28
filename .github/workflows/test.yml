@@ -8,5 +8,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: shellcheck phone-installer tests/run.sh
+      - run: shellcheck phone-installer mac-cleanup tests/run.sh tests/cleanup.sh
       - run: tests/run.sh
+      - run: tests/cleanup.sh

@@ -1,0 +1,526 @@
+#!/usr/bin/env bash
+# Clears what working on the registered apps leaves on this Mac: finished git worktrees, old Xcode builds, leftover
+# simulators, test databases, Maestro recordings and temp files. A launchd job starts it every morning, but it only
+# does something once a week (Sunday, or the next morning the Mac is awake), and only for apps that had commits since
+# their last cleanup.
+#
+# Nobody watches it, so the rule everywhere is: delete only what a check proved finished; when a check fails or can't
+# tell, keep the item and log why. It never touches phone-installer's build copies, anything in ~/Documents (macOS
+# doesn't let background jobs read it), simulators or Docker data that other projects share, or git branches.
+#
+# Usage:
+#   mac-cleanup dry-run      list what a cleanup would delete and keep, deleting nothing
+#   mac-cleanup run          clean up now, whatever the day
+#   mac-cleanup scheduled    what the job runs: clean up only if this week's is due
+set -euo pipefail
+
+# Overridable so the tests can run against a throwaway home.
+HOME_DIR="${PHONE_INSTALLER_HOME:-$HOME/.phone-installer}"
+TEMP_ROOTS="${MAC_CLEANUP_TEMP_ROOTS:-/tmp $(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)}"
+
+APPS_DIR="$HOME_DIR/apps"
+BUILDS_DIR="$HOME_DIR/builds"
+# `last-pass`, plus one file per app: when its commits were last checked (epoch seconds).
+STATE_DIR="$HOME_DIR/cleanup"
+DERIVED_DATA="$HOME/Library/Developer/Xcode/DerivedData"
+SIMULATORS="$HOME/Library/Developer/CoreSimulator/Devices"
+RECORDINGS="$HOME/.maestro/tests"
+
+DAY=86400
+WORKTREE_IDLE_DAYS=3
+SIMULATOR_IDLE_DAYS=3
+DATABASE_IDLE_DAYS=3
+BUILD_IDLE_DAYS=7
+# A day of Maestro runs can leave several GB, so recordings go sooner than other temp files.
+RECORDING_IDLE_DAYS=3
+TEMP_IDLE_DAYS=7
+FETCH_ATTEMPTS="${MAC_CLEANUP_FETCH_ATTEMPTS:-10}"
+FETCH_WAIT_SECONDS=30
+
+# Files git ignores that installs, builds and test runs make again, by name.
+REBUILDABLE='^(node_modules|\.venv|venv|\.expo|expo-env\.d\.ts|ios|android|Pods|build|dist|coverage|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.DS_Store|.*\.egg-info|.*\.pyc|.*\.tsbuildinfo)$'
+
+DRY_RUN=""
+WORK=""
+
+log() {
+  echo "$(date '+%F %T') $*"
+}
+
+notify() {
+  osascript -e "display notification \"$1\" with title \"Mac cleanup\"" >/dev/null 2>&1 || true
+}
+
+keep() {
+  log "keep   $1: $2"
+}
+
+# Records $2 KB as freed (or as what a dry run would free).
+count_freed() {
+  echo "$2" >>"$WORK/freed"
+  log "${DRY_RUN:+would }delete $1 ($(human_size "$2"))"
+}
+
+human_size() {
+  awk -v kb="$1" 'BEGIN { if (kb >= 1048576) printf "%.1f GB", kb / 1048576; else printf "%.0f MB", kb / 1024 }'
+}
+
+size_kb() {
+  local kb
+  kb=$(du -sk "$1" 2>/dev/null | cut -f1) || true
+  echo "${kb:-0}"
+}
+
+# Deletes $1, which must be a real file or folder directly inside $2.
+delete_path() {
+  local path=$1 parent=$2
+  if [ "$(dirname "$path")" != "$parent" ] || [ -L "$path" ] || [ ! -e "$path" ]; then
+    keep "$path" "not a plain item in $parent"
+    return
+  fi
+  local kb
+  kb=$(size_kb "$path")
+  if [ -z "$DRY_RUN" ] && ! rm -rf "$path"; then
+    keep "$path" "deleting it failed part way"
+    return
+  fi
+  count_freed "$path" "$kb"
+}
+
+# True when nothing in $1 changed in the last $2 days. A folder that can't be fully read counts as in use.
+# node_modules is skipped for speed: installs also change files outside it.
+idle_for() {
+  local recent
+  recent=$(find "$1" -name node_modules -prune -o -mtime "-$2" -print -quit 2>/dev/null) || return 1
+  [ -z "$recent" ]
+}
+
+# True when a running program's current folder is $1 or inside it.
+in_use() {
+  awk -v folder="n$1" '$0 == folder || index($0, folder "/") == 1 { found = 1 } END { exit !found }' \
+    "$WORK/folders-in-use"
+}
+
+registered_apps() {
+  [ -d "$APPS_DIR" ] || return 0
+  ls "$APPS_DIR"
+}
+
+app_field() {
+  sed -n "s/^$2=//p" "$APPS_DIR/$1" | tail -1
+}
+
+# Fetches every branch and pull request into refs of our own, so a phone install fetching in the same clone at the same
+# moment (both jobs start when the Mac wakes) can't collide with it. Right after a wake the network may not be up yet.
+fetch_refs() {
+  local clone=$1 attempt
+  for ((attempt = 1; attempt <= FETCH_ATTEMPTS; attempt++)); do
+    if git -C "$clone" -c gc.auto=0 -c maintenance.auto=false fetch --quiet --prune --no-tags --no-write-fetch-head \
+      origin '+refs/heads/*:refs/cleanup/heads/*' '+refs/pull/*/head:refs/cleanup/pull/*'; then
+      return 0
+    fi
+    [ "$attempt" -eq "$FETCH_ATTEMPTS" ] || sleep "$FETCH_WAIT_SECONDS"
+  done
+  return 1
+}
+
+had_commits_since() {
+  local clone=$1 since=$2 newest
+  newest=$(git -C "$clone" for-each-ref --sort=-committerdate --count=1 --format='%(committerdate:unix)' refs/cleanup)
+  [ "${newest:-0}" -gt "$since" ]
+}
+
+# The folder the app's worktrees live in, from its .gtrconfig.
+worktrees_dir() {
+  local clone=$1 branch=$2 dir
+  dir=$(git -C "$clone" config --blob "refs/cleanup/heads/$branch:.gtrconfig" worktrees.dir 2>/dev/null) || return 0
+  # shellcheck disable=SC2088 # the config holds a literal ~
+  case "$dir" in
+    '~/.worktrees/'?*) echo "$HOME/${dir#'~/'}" ;;
+  esac
+}
+
+# Writes the git trees of all finished work (main and merged pull requests) to $3.finished, and those of open pull
+# requests to $3.open. Fails when GitHub can't say which pull requests are open.
+list_trees() {
+  local clone=$1 branch=$2 out=$3 remote slug
+  remote=$(git -C "$clone" remote get-url origin)
+  slug=$(sed -E 's#^.*github\.com[:/]##; s#\.git$##' <<<"$remote")
+  gh api --paginate "repos/$slug/pulls?state=all&per_page=100" \
+    --jq '.[] | [.number, (if .merged_at then "merged" else .state end)] | @tsv' >"$out.pulls" || return 1
+
+  # Pull requests whose ref is missing are left out rather than failing the lot.
+  git -C "$clone" for-each-ref --format='%(refname)' refs/cleanup/pull >"$out.refs" || return 1
+  local state
+  for state in merged open; do
+    awk -v state="$state" 'NR == FNR { have[$1] = 1; next }
+      $2 == state && ("refs/cleanup/pull/" $1) in have { print "refs/cleanup/pull/" $1 }' \
+      "$out.refs" "$out.pulls" >"$out.$state-refs"
+  done
+  { echo "refs/cleanup/heads/$branch" && cat "$out.merged-refs"; } |
+    git -C "$clone" log --stdin --format=%T >"$out.finished" || return 1
+  : >"$out.open"
+  if [ -s "$out.open-refs" ]; then
+    git -C "$clone" log --no-walk --stdin --format=%T <"$out.open-refs" >"$out.open" || return 1
+  fi
+}
+
+# Prints the git tree of everything in a worktree that git doesn't ignore, uncommitted and untracked files included.
+# The worktree's own git data is in ~/Documents, out of reach for this job, so this goes through the clone, with a
+# throwaway index and object folder.
+worktree_tree() {
+  local clone=$1 worktree=$2 scratch
+  scratch=$(mktemp -d "$WORK/tree.XXXXXX")
+  mkdir "$scratch/objects"
+  local objects
+  objects=$(git -C "$clone" rev-parse --path-format=absolute --git-path objects) || return 1
+  (
+    export GIT_DIR="$clone/.git" GIT_WORK_TREE="$worktree" GIT_INDEX_FILE="$scratch/index"
+    export GIT_OBJECT_DIRECTORY="$scratch/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects"
+    cd "$worktree" && git add -A . 2>/dev/null && git write-tree
+  ) || return 1
+  rm -rf "$scratch"
+}
+
+# True when a file git ignores (an edited .env, local data) was changed after the worktree was made, so the worktree may
+# hold the only copy. The .env files copied in while making it are older than that, and rebuildable files don't count.
+# Its .git file is written once, when the worktree is made; the ten minutes cover copying and installing.
+has_local_files() {
+  local clone=$1 worktree=$2 entry
+  perl -e 'open(F, ">", $ARGV[1]) or die; close F; $t = (stat $ARGV[0])[9] + 600; utime($t, $t, $ARGV[1]) or die' \
+    "$worktree/.git" "$WORK/made" || return 0
+  GIT_INDEX_FILE="$WORK/no-index" git -C "$worktree" --git-dir="$clone/.git" --work-tree="$worktree" \
+    ls-files -z --others --ignored --exclude-standard --directory >"$WORK/ignored" || return 0
+  while IFS= read -r -d '' entry; do
+    if [[ "$(basename "$entry")" =~ $REBUILDABLE ]]; then
+      continue
+    fi
+    if [ -n "$(find "$worktree/$entry" -newer "$WORK/made" ! -type d -print -quit 2>&1)" ]; then
+      return 0
+    fi
+  done <"$WORK/ignored"
+  return 1
+}
+
+# True when a Docker container uses files from $1, or Docker can't say and the worktree has a compose file. Archie's
+# Postgres keeps using a folder of whichever worktree first started it.
+mounted_in_docker() {
+  if [ ! -e "$WORK/mounts" ]; then
+    return "$([ -e "$1/docker-compose.yml" ] && echo 0 || echo 1)"
+  fi
+  awk -v folder="$1" '$0 == folder || index($0, folder "/") == 1 { found = 1 } END { exit !found }' "$WORK/mounts"
+}
+
+# Writes the folders Docker containers use, stopped ones included, to $WORK/mounts; no file when Docker can't say.
+list_mounts() {
+  local containers
+  containers=$(docker ps -aq 2>/dev/null) || return 0
+  if [ -z "$containers" ]; then
+    : >"$WORK/mounts"
+    return
+  fi
+  # shellcheck disable=SC2086 # one argument per container
+  if docker inspect --format '{{range .Mounts}}{{println .Source}}{{end}}' $containers >"$WORK/mounts.new" 2>/dev/null; then
+    mv "$WORK/mounts.new" "$WORK/mounts"
+  fi
+}
+
+# A worktree goes only when its files are exactly those of a commit that is on main or in a merged pull request, so
+# everything in it is already on GitHub. Its branch and stashes stay in the main checkout either way.
+clean_worktrees() {
+  local clone=$1 branch=$2 dir=$3
+  [ -d "$dir" ] || return 0
+  local trees="$WORK/trees"
+  if ! list_trees "$clone" "$branch" "$trees"; then
+    keep "$dir" "couldn't list the pull requests"
+    return
+  fi
+
+  local worktree tree
+  for worktree in "$dir"/*; do
+    [ -d "$worktree" ] || continue
+    if [ ! -f "$worktree/.git" ]; then
+      keep "$worktree" "not a git worktree"
+    elif in_use "$worktree"; then
+      keep "$worktree" "a program is running in it"
+    elif ! idle_for "$worktree" "$WORKTREE_IDLE_DAYS"; then
+      keep "$worktree" "changed in the last $WORKTREE_IDLE_DAYS days"
+    elif ! tree=$(worktree_tree "$clone" "$worktree") || [ -z "$tree" ]; then
+      keep "$worktree" "couldn't compare it with GitHub"
+    elif grep -qx "$tree" "$trees.open"; then
+      keep "$worktree" "its pull request is open"
+    elif ! grep -qx "$tree" "$trees.finished"; then
+      keep "$worktree" "has work that isn't on main or in a merged pull request"
+      echo "$worktree" >>"$WORK/unfinished"
+    elif has_local_files "$clone" "$worktree"; then
+      keep "$worktree" "has a changed file that git ignores, such as .env"
+      echo "$worktree" >>"$WORK/unfinished"
+    elif mounted_in_docker "$worktree"; then
+      keep "$worktree" "a Docker container uses it, or Docker isn't running to ask"
+    else
+      delete_path "$worktree" "$dir"
+      echo "$worktree" >>"$WORK/deleted-worktrees"
+    fi
+  done
+}
+
+# True when the worktree folder is gone, or a dry run would have deleted it.
+worktree_gone() {
+  [ ! -e "$1" ] || grep -qxF "$1" "$WORK/deleted-worktrees"
+}
+
+# Xcode keeps one build folder per checkout and records which one it is for. A deleted worktree's build is useless; the
+# main checkout's goes after a quiet week and is rebuilt when next needed.
+clean_builds() {
+  local repo=$1 dir=$2
+  if pgrep -x "Xcode|xcodebuild" >/dev/null; then
+    keep "$DERIVED_DATA" "Xcode is running"
+    return
+  fi
+  local build workspace worktree
+  for build in "$DERIVED_DATA"/*; do
+    [ -f "$build/info.plist" ] || continue
+    workspace=$(plutil -extract WorkspacePath raw -o - "$build/info.plist" 2>/dev/null) || continue
+    if [ -n "$dir" ] && [[ "$workspace" == "$dir"/* ]]; then
+      worktree=${workspace#"$dir"/}
+      worktree="$dir/${worktree%%/*}"
+      if worktree_gone "$worktree"; then
+        delete_path "$build" "$DERIVED_DATA"
+      else
+        keep "$build" "its worktree is still there"
+      fi
+    elif [[ "$workspace" == "$repo"/* ]]; then
+      if idle_for "$build" "$BUILD_IDLE_DAYS"; then
+        delete_path "$build" "$DERIVED_DATA"
+      else
+        keep "$build" "used in the last $BUILD_IDLE_DAYS days"
+      fi
+    fi
+  done
+}
+
+# Prints the name each remaining worktree has in simulator and database names (WORKTREE_SLUG in Archie's Makefile).
+worktree_slugs() {
+  local dir=$1 worktree
+  for worktree in "$dir"/*; do
+    if [ -d "$worktree" ] && ! worktree_gone "$worktree"; then
+      basename "$worktree" | tr -c 'a-zA-Z0-9\n' '_' | tr '[:upper:]' '[:lower:]'
+    fi
+  done
+}
+
+# Only simulators named "Archie <worktree>", which `make sim` creates. The stock ones are shared by every project.
+clean_archie_simulators() {
+  local slugs=$1 udid state name kb
+  if ! xcrun simctl list devices -j >"$WORK/simulators.json" 2>/dev/null; then
+    keep "simulators" "couldn't list them"
+    return
+  fi
+  jq -r '.devices[][] | select(.name | startswith("Archie ")) | [.udid, .state, .name] | @tsv' \
+    "$WORK/simulators.json" >"$WORK/simulators"
+  while IFS=$'\t' read -r udid state name; do
+    if grep -qxF "${name#Archie }" "$slugs"; then
+      keep "simulator $name" "its worktree is still there"
+    elif [ "$state" != Shutdown ]; then
+      keep "simulator $name" "it is running"
+    elif [ ! -d "$SIMULATORS/$udid" ] || ! idle_for "$SIMULATORS/$udid" "$SIMULATOR_IDLE_DAYS"; then
+      keep "simulator $name" "used in the last $SIMULATOR_IDLE_DAYS days"
+    else
+      kb=$(size_kb "$SIMULATORS/$udid")
+      if [ -n "$DRY_RUN" ] || xcrun simctl delete "$udid" </dev/null; then
+        count_freed "simulator $name" "$kb"
+      else
+        keep "simulator $name" "deleting it failed"
+      fi
+    fi
+  done <"$WORK/simulators"
+}
+
+# True when database $1 belongs to a worktree listed in $2. Postgres cuts names at 63 characters, and test workers add
+# a suffix, so this compares beginnings; at worst it keeps one database too many.
+database_has_worktree() {
+  local database=$1 slugs=$2 slug prefix
+  while read -r slug; do
+    for prefix in "archie_$slug" "archie_test_$slug"; do
+      [[ "$database" == "${prefix:0:55}"* ]] && return 0
+    done
+  done <"$slugs"
+  return 1
+}
+
+# Archie's worktrees each get databases in one shared Postgres container. Never starts Docker for this.
+clean_archie_databases() {
+  local slugs=$1 container database kb
+  container=$(docker ps --filter publish=5434 --format '{{.Names}}' 2>/dev/null | head -1) || true
+  if [ -z "$container" ]; then
+    log "skip   Archie's test databases: Postgres isn't running"
+    return
+  fi
+  # Exact names keep the main checkout's two databases. PG_VERSION is written once, when a database is created.
+  if ! docker exec "$container" psql -U archie -d archie -tA -F ' ' -c "
+    SELECT datname, pg_database_size(oid) / 1024 FROM pg_database d
+    WHERE datname LIKE 'archie\\_%' AND datname <> 'archie_test'
+      AND (pg_stat_file('base/' || oid || '/PG_VERSION')).modification < now() - interval '$DATABASE_IDLE_DAYS days'
+      AND NOT EXISTS (SELECT 1 FROM pg_stat_activity a WHERE a.datid = d.oid)" >"$WORK/databases"; then
+    keep "Archie's test databases" "couldn't list them"
+    return
+  fi
+  while read -r database kb; do
+    [[ "$database" =~ ^archie_[a-z0-9_]+$ ]] || continue
+    if database_has_worktree "$database" "$slugs"; then
+      keep "database $database" "its worktree is still there"
+    # Without --force, Postgres refuses if something connected in the meantime.
+    elif [ -n "$DRY_RUN" ] || docker exec "$container" dropdb -U archie "$database" </dev/null; then
+      count_freed "database $database" "$kb"
+    else
+      keep "database $database" "deleting it failed"
+    fi
+  done <"$WORK/databases"
+}
+
+# Maestro keeps every project's recordings in one folder, so a run counts as the app's only if it names its bundle id.
+clean_recordings() {
+  local clone=$1 branch=$2 bundle_ids recording
+  [ -d "$RECORDINGS" ] || return 0
+  bundle_ids=$(git -C "$clone" grep -hoE 'bundleIdentifier"?: *"[^"]+"' "refs/cleanup/heads/$branch" -- \
+    '*app.json' '*app.config.*' |
+    sed -E 's/.*"([^"]+)"$/\1/' | sort -u) || true
+  [ -n "$bundle_ids" ] || return 0
+  for recording in "$RECORDINGS"/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_*; do
+    [ -d "$recording" ] || continue
+    if idle_for "$recording" "$RECORDING_IDLE_DAYS" &&
+      grep -rqwF --include='*.json' --include='*.log' --include='*.yaml' -e "$bundle_ids" "$recording"; then
+      delete_path "$recording" "$RECORDINGS"
+    fi
+  done
+}
+
+# Logs, screenshots and the like that carry the app's name.
+clean_temp_files() {
+  local name=$1 root item
+  for root in $TEMP_ROOTS; do
+    root=$(cd "$root" 2>/dev/null && pwd -P) || continue
+    for item in "$root/$name"[-_.]*; do
+      [ -e "$item" ] || continue
+      if [ -n "$(find "$item" -name .git -print -quit 2>/dev/null)" ]; then
+        keep "$item" "it holds a git checkout"
+      elif ! in_use "$item" && idle_for "$item" "$TEMP_IDLE_DAYS"; then
+        delete_path "$item" "$root"
+      fi
+    done
+  done
+}
+
+clean_app() {
+  local name=$1 now=$2
+  local clone="$BUILDS_DIR/$name" repo branch since dir
+  repo=$(app_field "$name" repo)
+  branch=$(app_field "$name" branch)
+  since=$(cat "$STATE_DIR/$name" 2>/dev/null || echo $((now - 7 * DAY)))
+
+  if [ ! -d "$clone/.git" ] || ! fetch_refs "$clone"; then
+    log "$name: couldn't check for commits; will try again tomorrow"
+    touch "$WORK/unchecked"
+    return
+  fi
+  if ! had_commits_since "$clone" "$since"; then
+    log "$name: no commits since its last cleanup; skipping it"
+    [ -n "$DRY_RUN" ] || echo "$now" >"$STATE_DIR/$name"
+    return
+  fi
+
+  log "$name: had commits; cleaning up"
+  echo "$name" >>"$WORK/cleaned"
+  dir=$(worktrees_dir "$clone" "$branch")
+  if [ -n "$dir" ]; then
+    clean_worktrees "$clone" "$branch" "$dir"
+  fi
+  clean_builds "$repo" "$dir"
+  if [ "$name" = archie ] && [ -n "$dir" ]; then
+    worktree_slugs "$dir" >"$WORK/slugs"
+    clean_archie_simulators "$WORK/slugs"
+    clean_archie_databases "$WORK/slugs"
+  fi
+  clean_recordings "$clone" "$branch"
+  clean_temp_files "$name"
+  [ -n "$DRY_RUN" ] || echo "$now" >"$STATE_DIR/$name"
+}
+
+report() {
+  local freed unfinished message
+  freed=$(human_size "$(awk '{ kb += $1 } END { print kb + 0 }' "$WORK/freed")")
+  unfinished=$(wc -l <"$WORK/unfinished" | tr -d ' ')
+  if [ ! -s "$WORK/cleaned" ]; then
+    log "no app needed a cleanup"
+    return
+  fi
+  message="Freed $freed after $(paste -sd, - <"$WORK/cleaned" | sed 's/,/, /g')."
+  if [ "$unfinished" -gt 0 ]; then
+    message="$message Kept $unfinished worktree(s) with unfinished work."
+  fi
+  if [ -n "$DRY_RUN" ]; then
+    log "dry run, nothing deleted: ${message/Freed/Would free}"
+    return
+  fi
+  log "$message"
+  notify "$message See ~/.phone-installer/mac-cleanup.log"
+}
+
+clean_up() {
+  local now name result
+  now=$(date +%s)
+  [ -n "$DRY_RUN" ] || mkdir -p "$STATE_DIR"
+  WORK=$(mktemp -d)
+  trap 'rm -rf "$WORK"' EXIT
+  : >"$WORK/freed"
+  : >"$WORK/unfinished"
+  : >"$WORK/deleted-worktrees"
+  : >"$WORK/cleaned"
+  # lsof exits non-zero when it can't see some processes, which is normal without root.
+  lsof -d cwd -Fn >"$WORK/folders-in-use" 2>/dev/null || true
+  if [ ! -s "$WORK/folders-in-use" ]; then
+    log "couldn't list which folders are in use; leaving everything"
+    return 1
+  fi
+
+  list_mounts
+  for name in $(registered_apps); do
+    # A subshell, so one app's unexpected error ends only its own cleanup.
+    set +e
+    (
+      set -e
+      clean_app "$name" "$now"
+    )
+    result=$?
+    set -e
+    if [ "$result" -ne 0 ]; then
+      log "$name: cleanup stopped early (exit $result)"
+      touch "$WORK/unchecked"
+    fi
+  done
+  report
+  if [ -z "$DRY_RUN" ] && [ ! -e "$WORK/unchecked" ]; then
+    echo "$now" >"$STATE_DIR/last-pass"
+  fi
+}
+
+# Sundays, or any day once the last cleanup is over a week old, because the Mac was off or offline on Sunday.
+is_due() {
+  local last age
+  last=$(cat "$STATE_DIR/last-pass" 2>/dev/null || echo 0)
+  age=$(($(date +%s) - last))
+  [ "$age" -gt $((7 * DAY + 3600)) ] || { [ "$(date +%u)" = 7 ] && [ "$age" -gt "$DAY" ]; }
+}
+
+case "${1:-}" in
+  dry-run)
+    DRY_RUN=1
+    clean_up
+    ;;
+  run) clean_up ;;
+  scheduled) if is_due; then clean_up; fi ;;
+  *)
+    sed -n '11,14p' "$0" >&2
+    exit 2
+    ;;
+esac
