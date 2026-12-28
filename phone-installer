@@ -25,6 +25,12 @@ LABEL="com.sampocs.phone-installer"
 # Both overridable so the tests can run against a throwaway home.
 HOME_DIR="${PHONE_INSTALLER_HOME:-$HOME/.phone-installer}"
 PLIST="${PHONE_INSTALLER_PLIST:-$HOME/Library/LaunchAgents/$LABEL.plist}"
+# The weekly Mac cleanup (the mac-cleanup script) is a second job that reuses the registered apps and their clones.
+CLEANUP_LABEL="com.sampocs.mac-cleanup"
+CLEANUP_PLIST="$(dirname "$PLIST")/$CLEANUP_LABEL.plist"
+CLEANUP_BIN="$HOME_DIR/mac-cleanup"
+CLEANUP_LOG_FILE="$HOME_DIR/mac-cleanup.log"
+CLEANUP_HOUR=9
 
 # The job runs this copy, so pulling or deleting the repo checkout can't change a run under it.
 BIN="$HOME_DIR/phone-installer"
@@ -266,7 +272,8 @@ register() {
 unregister() {
   local name=${1:-}
   [ -n "$name" ] && [ -f "$APPS_DIR/$name" ] || die "${name:-<name>} isn't registered"
-  rm -rf "${BUILDS_DIR:?}/${name:?}" "$APPS_DIR/${name:?}" "$INSTALLED_DIR/${name:?}"
+  rm -rf "${BUILDS_DIR:?}/${name:?}" "$APPS_DIR/${name:?}" "$INSTALLED_DIR/${name:?}" \
+    "$HOME_DIR/cleanup/${name:?}"
   echo "Unregistered $name"
 }
 
@@ -332,6 +339,11 @@ status() {
   else
     echo "Job: not installed; run phone-installer setup from a checkout of the phone-installer repo"
   fi
+  if launchctl print "gui/$(id -u)/$CLEANUP_LABEL" >/dev/null 2>&1; then
+    echo "Mac cleanup: loaded, weekly (log: $CLEANUP_LOG_FILE)"
+  else
+    echo "Mac cleanup: not installed"
+  fi
 }
 
 write_uninstaller() {
@@ -341,13 +353,46 @@ write_uninstaller() {
 #!/usr/bin/env bash
 # Removes everything phone-installer put on this Mac (listed in $HOME_DIR/README.md).
 set -u
-rm -f "$PLIST"
+rm -f "$PLIST" "$CLEANUP_PLIST"
 rm -rf "$HOME_DIR"
 echo "Removed phone-installer and $HOME_DIR"
+launchctl bootout "gui/\$(id -u)/$CLEANUP_LABEL" 2>/dev/null
 launchctl bootout "gui/\$(id -u)/$LABEL" 2>/dev/null
 exit 0
 EOF
   chmod +x "$UNINSTALLER"
+}
+
+# Starts every morning, because launchd can't say "Sunday, or the next day the Mac is on"; the script itself decides
+# whether this week's cleanup is due. launchd runs a start missed while asleep at the next wake. caffeinate keeps the
+# Mac from idling back to sleep half way.
+write_cleanup_plist() {
+  local job_path=$1
+  cat >"$CLEANUP_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$CLEANUP_LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/caffeinate</string><string>-i</string>
+    <string>$CLEANUP_BIN</string><string>scheduled</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>$job_path</string>
+    <key>LANG</key><string>en_US.UTF-8</string>
+  </dict>
+  <key>WorkingDirectory</key><string>$HOME_DIR</string>
+  <key>StartCalendarInterval</key>
+  <dict><key>Hour</key><integer>$CLEANUP_HOUR</integer><key>Minute</key><integer>0</integer></dict>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>$CLEANUP_LOG_FILE</string>
+  <key>StandardErrorPath</key><string>$CLEANUP_LOG_FILE</string>
+</dict>
+</plist>
+EOF
 }
 
 setup() {
@@ -357,7 +402,11 @@ setup() {
 
   mkdir -p "$HOME_DIR" "$(dirname "$PLIST")"
   cp "$source_dir/phone-installer" "$BIN"
-  chmod +x "$BIN"
+  cp "$source_dir/mac-cleanup" "$CLEANUP_BIN"
+  chmod +x "$BIN" "$CLEANUP_BIN"
+  # A new install waits for its first Sunday instead of cleaning up the next morning.
+  mkdir -p "$HOME_DIR/cleanup"
+  [ -f "$HOME_DIR/cleanup/last-pass" ] || date +%s >"$HOME_DIR/cleanup/last-pass"
   cp "$source_dir/MAC_FOOTPRINT.md" "$HOME_DIR/README.md"
   write_uninstaller
 
@@ -392,7 +441,11 @@ setup() {
 EOF
   launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
   launchctl bootstrap "gui/$(id -u)" "$PLIST"
+  write_cleanup_plist "$job_path"
+  launchctl bootout "gui/$(id -u)/$CLEANUP_LABEL" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$CLEANUP_PLIST"
   echo "Installed $LABEL: checks every $((INTERVAL_SECONDS / 60)) minutes while awake."
+  echo "Installed $CLEANUP_LABEL: cleans up weekly, Sundays at $CLEANUP_HOUR:00 or when the Mac is next awake."
   echo "Everything it keeps is in $HOME_DIR (see README.md there); remove it all with $UNINSTALLER"
 }
 

@@ -98,6 +98,8 @@ make_app beta ". :(exclude)server"
 PATH="$HOME/.claude/rm-guard/abc:$PATH" "$TOOL" setup >/dev/null
 check "setup copies the tool, readme and uninstaller" test -x "$PHONE_INSTALLER_HOME/phone-installer" -a -f "$PHONE_INSTALLER_HOME/README.md" -a -x "$PHONE_INSTALLER_HOME/uninstall.sh"
 check "setup writes the plist and loads it" grep -q "bootstrap" "$WORK/launchctl"
+check "setup schedules the weekly cleanup from its own copy" grep -q "$PHONE_INSTALLER_HOME/mac-cleanup" "$HOME/Library/LaunchAgents/com.sampocs.mac-cleanup.plist"
+check "a new install waits for its first Sunday" test -s "$PHONE_INSTALLER_HOME/cleanup/last-pass" -a -x "$PHONE_INSTALLER_HOME/mac-cleanup"
 check "the plist runs the copy in ~/.phone-installer" grep -q "$PHONE_INSTALLER_HOME/phone-installer" "$PHONE_INSTALLER_PLIST"
 check "the plist PATH drops an agent session's own folder" bash -c "! grep -q /.claude/ '$PHONE_INSTALLER_PLIST'"
 check "the plist PATH keeps the rest" grep -q "/usr/bin" "$PHONE_INSTALLER_PLIST"
@@ -229,6 +231,7 @@ run_pass
 "$PHONE_INSTALLER_HOME/uninstall.sh" >/dev/null
 check "uninstall removes ~/.phone-installer and the plist" test ! -e "$PHONE_INSTALLER_HOME" -a ! -e "$PHONE_INSTALLER_PLIST"
 check "uninstall unloads the job" grep -q "bootout" "$WORK/launchctl"
+check "uninstall removes the cleanup job too" test ! -e "$HOME/Library/LaunchAgents/com.sampocs.mac-cleanup.plist"
 
 echo
 if [ "$FAILURES" -gt 0 ]; then

@@ -8,6 +8,8 @@ is closed therefore reaches the phone once the Mac is back.
 Apps are built one at a time from a single queue, so three merges at once never mean three iOS builds at once.
 Each install posts a macOS notification.
 
+A second job, [mac-cleanup](#weekly-mac-cleanup), clears what working on those apps leaves on the Mac.
+
 ## Install
 
 ```bash
@@ -77,7 +79,29 @@ For the commands below, either use the full path `~/.phone-installer/phone-insta
 - If an app's repo is deleted, the next pass unregisters it and deletes its build copy. A folder macOS won't let it
   look into never counts as deleted. When the last app goes, the tool uninstalls itself.
 
+## Weekly Mac cleanup
+
+`mac-cleanup` is due every Sunday at 9:00, or the next morning the Mac is on if it was off or offline. It skips apps
+with no commits on any branch since their last cleanup, and does nothing when none had any. For the others it deletes:
+
+| What | Only when |
+| --- | --- |
+| Git worktrees in the app's `.gtrconfig` folder | Every file matches a commit on main or in a merged pull request, nothing changed for 3 days, no program runs in it, and it isn't an open pull request's |
+| Xcode builds (`DerivedData`) | Their worktree is gone, or they are the main checkout's and unused for 7 days. Skipped while Xcode is running |
+| `Archie <worktree>` simulators | Their worktree is gone, they are shut down, and unused for 3 days |
+| Archie's per-worktree Postgres databases | Their worktree is gone, nothing is connected, and they are over 3 days old. Never `archie` or `archie_test` |
+| Maestro recordings | Over 7 days old and they name the app's bundle id |
+| `<app>-*` files in `/tmp` and `$TMPDIR` | Unchanged for 7 days, with no git checkout inside |
+
+Anything it can't check is kept and logged. It never touches phone-installer's build copies, other projects' files,
+shared simulators, Docker images and volumes, or git branches. A deleted worktree's branch stays in the main checkout,
+which lists the worktree until `git worktree prune` runs there (the job can't, as it can't read `~/Documents`).
+
+`~/.phone-installer/mac-cleanup dry-run` lists what it would do, `run` does it now, and
+`~/.phone-installer/mac-cleanup.log` says what it did. To turn off only the cleanup:
+`launchctl bootout gui/$(id -u)/com.sampocs.mac-cleanup; rm ~/Library/LaunchAgents/com.sampocs.mac-cleanup.plist`.
+
 ## Tests
 
-`tests/run.sh` runs the tool end to end against real git repos in a throwaway home, with stand-ins for the Mac-only
-commands (`launchctl`, `pmset`, `xcrun`, `osascript`), so it runs on Linux too.
+`tests/run.sh` and `tests/cleanup.sh` run the tools end to end against real git repos in a throwaway home, with
+stand-ins for the Mac-only commands, so they run on Linux too.
