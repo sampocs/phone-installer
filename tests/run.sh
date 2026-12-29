@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end tests for phone-installer on a throwaway home: real git repos, with stand-ins for the Mac-only
-# commands (launchctl, pmset, xcrun, osascript) so they also run on Linux. Usage: tests/run.sh
+# commands (launchctl, xcrun, osascript) so they also run on Linux. Usage: tests/run.sh
 set -euo pipefail
 
 TOOL="$(cd "$(dirname "$0")/.." && pwd)/phone-installer"
@@ -13,17 +13,11 @@ export PHONE_INSTALLER_HOME="$HOME/.phone-installer"
 export PHONE_INSTALLER_PLIST="$HOME/Library/LaunchAgents/test.plist"
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
 STUBS="$WORK/stubs"
-# The stand-ins read these files, so a test changes the Mac's power or the phone's presence by writing them.
-POWER_FILE="$WORK/power"
+# The xcrun stand-in reads this file, so a test changes the phone's presence by writing it.
 PHONE_FILE="$WORK/phone"
 mkdir -p "$HOME" "$STUBS"
-echo "AC Power" >"$POWER_FILE"
 echo "connected" >"$PHONE_FILE"
 
-cat >"$STUBS/pmset" <<EOF
-#!/usr/bin/env bash
-echo "Now drawing from '\$(cat "$POWER_FILE")'"
-EOF
 cat >"$STUBS/xcrun" <<EOF
 #!/usr/bin/env bash
 # Xcode 27's layout: a simulator that is always available, and the phone by UDID with the state under test.
@@ -136,18 +130,14 @@ check "an app change rebuilds alpha" test "$(installs alpha)" = 2
 check "it builds main's newest commit" test "$(tail -1 "$WORK/alpha.installs")" = "$(main_sha alpha)"
 check "beta stays untouched" test "$(installs beta)" = 1
 
-# --- waits for power and for the phone
+# --- waits for the phone
 commit_to alpha app/screen.txt
-echo "Battery Power" >"$POWER_FILE"
-run_pass
-check "on battery it waits" test "$(installs alpha)" = 2
-echo "AC Power" >"$POWER_FILE"
 echo "unavailable" >"$PHONE_FILE"
 run_pass
 check "without the phone it waits" test "$(installs alpha)" = 2
 echo "connected" >"$PHONE_FILE"
 run_pass
-check "with power and phone back it installs" test "$(installs alpha)" = 3
+check "with the phone back it installs" test "$(installs alpha)" = 3
 
 # --- a manual install recorded by the app's own script counts
 commit_to beta app/screen.txt

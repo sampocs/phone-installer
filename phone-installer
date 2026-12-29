@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Keeps the iPhone on the latest build of every registered app without anyone watching. One launchd job checks
 # every 15 minutes while the Mac is awake (and once on wake or login) whether any app's main branch has app changes
-# the phone doesn't have yet. If the Mac is on power and the phone is reachable, it builds that commit and installs
-# it, one app at a time, so several merges never mean several iOS builds at once.
+# the phone doesn't have yet. If the phone is reachable, it builds that commit and installs it, one app at a time, so
+# several merges never mean several iOS builds at once.
 #
 # Each app describes itself in a phone-install.conf at its repo root (see README.md); registering an app records
 # where its repo lives on this Mac and its GitHub remote. The job builds from its own clone of that remote, never from
@@ -72,11 +72,6 @@ app_field() {
 registered_apps() {
   [ -d "$APPS_DIR" ] || return 0
   ls "$APPS_DIR"
-}
-
-on_ac_power() {
-  # Not a pipe into grep -q: under pipefail, grep exiting early can fail the pipeline.
-  grep -q "AC Power" <<<"$(pmset -g batt 2>/dev/null)"
 }
 
 phone_available() {
@@ -162,10 +157,6 @@ run_app() {
   local target
   target=$(pending_sha "$name" "$clone" "$branch" "$(conf_get app_paths <<<"$conf")")
   if [ -z "$target" ]; then
-    return
-  fi
-  if ! on_ac_power; then
-    log "$name: ${target:0:7} pending; waiting for the Mac to be plugged in"
     return
   fi
   if ! phone_available; then
@@ -432,7 +423,7 @@ setup() {
   <key>StartInterval</key><integer>$INTERVAL_SECONDS</integer>
   <key>RunAtLoad</key><true/>
   <!-- Standard, not Background: macOS keeps Background jobs on the efficiency cores, which made a Release build
-       take about 30 minutes instead of a few. Builds only start on AC power anyway. -->
+       take about 30 minutes instead of a few. -->
   <key>ProcessType</key><string>Standard</string>
   <key>StandardOutPath</key><string>$LOG_FILE</string>
   <key>StandardErrorPath</key><string>$LOG_FILE</string>

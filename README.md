@@ -1,9 +1,9 @@
 # phone-installer
 
 Keeps the iPhone on the latest build of each of my apps without anyone watching. One background job on the Mac checks
-every 15 minutes while the Mac is awake whether an app's `main` has changes the phone doesn't have yet. If the Mac is
-plugged in and the phone is reachable, it builds that commit and installs it on the phone. A merge made while the Mac
-is closed therefore reaches the phone once the Mac is back.
+every 15 minutes while the Mac is awake whether an app's `main` has changes the phone doesn't have yet. If the phone
+is reachable, it builds that commit and installs it, whether the Mac is plugged in or on battery. A merge made while
+the Mac is closed therefore reaches the phone once the Mac is back.
 
 Apps are built one at a time from a single queue, so three merges at once never mean three iOS builds at once.
 Each install posts a macOS notification.
@@ -73,7 +73,7 @@ For the commands below, either use the full path `~/.phone-installer/phone-insta
   macOS won't let a background job read `~/Documents`, so it never needs Full Disk Access, and your checkout's branch
   or uncommitted edits never leak into a phone build.
 
-- Builds only on AC power, and only when an iPhone is connected or reachable over Wi-Fi.
+- Builds only when an iPhone is connected or reachable over Wi-Fi, whether the Mac is plugged in or on battery.
 - A failed build isn't recorded, so the next pass retries it; you get a notification pointing at the log.
 - A lock keeps passes from overlapping. A lock left by a pass that died (the Mac lost power mid-build) is taken over.
 - If an app's repo is deleted, the next pass unregisters it and deletes its build copy. A folder macOS won't let it
